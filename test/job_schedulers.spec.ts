@@ -1,0 +1,154 @@
+import { it, describe, beforeAll, afterAll, expect, vi } from 'vitest';
+import { Queue } from 'bullmq';
+import { createClient, RedisClientType } from 'redis';
+import { JobList, JobReadRequest } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
+import { Worker } from '../src/worker.js';
+import { marshallProtobufAny } from '../src/utilts.js';
+import { cfg } from './utils.js';
+
+vi.mock('../src/utilts.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/utilts.js')>();
+  const { Response_Decision } = await import(
+    '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/access_control.js'
+  );
+  return {
+    ...original,
+    checkAccessRequest: async () => ({
+      decision: Response_Decision.PERMIT,
+      operation_status: { code: 200, message: 'success' },
+    }),
+  };
+});
+
+const QUEUE_NAME = 'test-job';
+const DAY = 24 * 3600 * 1000;
+
+const recurringJob = (id: string, repeat: Record<string, unknown>) => ({
+  id,
+  type: 'test-job',
+  queue_name: QUEUE_NAME,
+  data: { payload: marshallProtobufAny({ testValue: 'test-value' }) },
+  options: { attempts: 1, repeat },
+});
+
+describe('recurring jobs as job schedulers', () => {
+  let worker: Worker;
+  let queue: Queue;
+  let repeatIdClient: RedisClientType;
+  const ids = [
+    'tz-cron-job-id', 'start-every-job-id', 'slot-every-job-id', 'twice-created-job-id', 'ended-job-id', 'cron-and-every-job-id'
+  ];
+
+  const schedulerOf = async (id: string) => {
+    const mapping = JSON.parse((await repeatIdClient.get(id))!);
+    return (await queue.getJobScheduler(mapping.repeatId))!;
+  };
+
+  beforeAll(async () => {
+    repeatIdClient = createClient({
+      url: cfg.get('redis:url'),
+      database: cfg.get('redis:db-indexes:db-repeatJobId'),
+    });
+    await repeatIdClient.connect();
+    await repeatIdClient.del(ids);
+
+    worker = new Worker();
+    cfg.set('events:kafka:groupId', 'job-schedulers');
+    await worker.start(cfg);
+    queue = worker.schedulingService.queuesList.find(q => q.name === QUEUE_NAME)!;
+    await queue.obliterate({ force: true });
+  }, 40000);
+
+  afterAll(async () => {
+    await queue?.obliterate({ force: true });
+    await repeatIdClient?.del(ids);
+    await repeatIdClient?.quit();
+    await worker?.stop();
+  }, 20000);
+
+  it('should pass cron, time zone, start and end date to the scheduler', async () => {
+    const startDate = new Date(Date.now() + DAY).toISOString();
+    const endDate = new Date(Date.now() + 30 * DAY).toISOString();
+    const result = await worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('tz-cron-job-id', { cron: '0 30 8 * * *', tz: 'Europe/Berlin', startDate, endDate })],
+      subject: {},
+    }));
+    expect(result.items![0]!.status!.code).toBe(200);
+
+    const scheduler = await schedulerOf('tz-cron-job-id');
+    expect(scheduler.pattern).toBe('0 30 8 * * *');
+    expect(scheduler.tz).toBe('Europe/Berlin');
+    expect(scheduler.startDate).toBe(Date.parse(startDate));
+    expect(scheduler.endDate).toBe(Date.parse(endDate));
+    expect(scheduler.next).toBeGreaterThanOrEqual(Date.parse(startDate));
+
+    const read = await worker.schedulingService.read(JobReadRequest.fromPartial({
+      filter: { job_ids: ['tz-cron-job-id'] }, subject: {},
+    }), {});
+    const repeat = read.items![0]!.payload!.options!.repeat!;
+    expect(repeat.cron).toBe('0 30 8 * * *');
+    expect(repeat.tz).toBe('Europe/Berlin');
+    expect(repeat.startDate).toBe(startDate);
+    expect(repeat.endDate).toBe(endDate);
+  });
+
+  it('should start an `every` job at a requested future start date', async () => {
+    const startDate = new Date(Date.now() + DAY).toISOString();
+    const result = await worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('start-every-job-id', { every: 60000, startDate })],
+      subject: {},
+    }));
+    expect(result.items![0]!.status!.code).toBe(200);
+    expect((await schedulerOf('start-every-job-id')).next).toBe(Date.parse(startDate));
+  });
+
+  it('should run an `every` job at multiples of the interval, as legacy repeatable jobs did', async () => {
+    const every = 60000;
+    const createdAt = Date.now();
+    const result = await worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('slot-every-job-id', { every })],
+      subject: {},
+    }));
+    const createdBy = Date.now();
+    expect(result.items![0]!.status!.code).toBe(200);
+    const nextSlot = (millis: number) => Math.floor(millis / every) * every + every;
+    expect([nextSlot(createdAt), nextSlot(createdBy)]).toContain((await schedulerOf('slot-every-job-id')).next);
+  });
+
+  it('should keep the SCS job id on the jobs of the scheduler', async () => {
+    const scheduler = await schedulerOf('slot-every-job-id');
+    const pendingJob = (await queue.getJob(`repeat:${scheduler.key}:${scheduler.next}`))!;
+    expect(pendingJob.opts.repeat!.jobId).toBe('slot-every-job-id');
+  });
+
+  it('should add one job scheduler when the same job is created twice at once', async () => {
+    const before = (await queue.getJobSchedulers()).length;
+    const create = () => worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('twice-created-job-id', { cron: '0 0 3 * * *' })],
+      subject: {},
+    }));
+    await Promise.all([create(), create()]);
+    expect(await queue.getJobSchedulers()).toHaveLength(before + 1);
+  });
+
+  it('should reject a recurring job whose end date has passed', async () => {
+    const result = await worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('ended-job-id', { cron: '0 0 1 * * *', endDate: new Date(Date.now() - DAY).toISOString() })],
+      subject: {},
+    }));
+    expect(result.items![0]!.status!.code).toBe(400);
+    expect(result.items![0]!.status!.message).toBe('End date must be greater than current timestamp');
+    expect(result.operation_status!.code).toBe(207);
+    expect(await repeatIdClient.get('ended-job-id')).toBeNull();
+  });
+
+  it('should reject a recurring job with both cron and every', async () => {
+    const result = await worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('cron-and-every-job-id', { cron: '0 0 1 * * *', every: 60000 })],
+      subject: {},
+    }));
+    expect(result.items![0]!.status!.code).toBe(400);
+    expect(result.items![0]!.status!.message).toBe('Both .pattern and .every options are defined for this repeatable job');
+    expect(result.operation_status!.code).toBe(207);
+  });
+});
