@@ -1,5 +1,5 @@
 import { it, describe, beforeAll, afterAll, expect, vi } from 'vitest';
-import { Queue } from 'bullmq';
+import { Queue, Worker as BullWorker } from 'bullmq';
 import { createClient, RedisClientType } from 'redis';
 import { JobList, JobReadRequest } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
 import { Worker } from '../src/worker.js';
@@ -36,7 +36,8 @@ describe('recurring jobs as job schedulers', () => {
   let queue: Queue;
   let repeatIdClient: RedisClientType;
   const ids = [
-    'tz-cron-job-id', 'start-every-job-id', 'slot-every-job-id', 'twice-created-job-id', 'ended-job-id', 'cron-and-every-job-id'
+    'tz-cron-job-id', 'start-every-job-id', 'slot-every-job-id', 'twice-created-job-id', 'ended-job-id', 'cron-and-every-job-id',
+    'recreated-job-id'
   ];
 
   const schedulerOf = async (id: string) => {
@@ -141,6 +142,30 @@ describe('recurring jobs as job schedulers', () => {
     expect(result.operation_status!.code).toBe(207);
     expect(await repeatIdClient.get('ended-job-id')).toBeNull();
   });
+
+  it('should create a recurring job again after its end date', async () => {
+    const create = (repeat: Record<string, unknown>) => worker.schedulingService.create(JobList.fromPartial({
+      items: [recurringJob('recreated-job-id', repeat)],
+      subject: {},
+    }));
+    const created = await create({ every: 1000, endDate: new Date(Date.now() + 2500).toISOString() });
+    expect(created.items![0]!.status!.code).toBe(200);
+    const { key } = await schedulerOf('recreated-job-id');
+
+    const bullWorker = new BullWorker(QUEUE_NAME, async (): Promise<void> => undefined, { connection: queue.opts.connection });
+    try {
+      await vi.waitFor(async () => {
+        const lastRun = await queue.getJob(`repeat:${key}:${(await queue.getJobScheduler(key))!.next}`);
+        expect(lastRun!.finishedOn).toBeDefined();
+      }, { timeout: 8000, interval: 100 });
+    } finally {
+      await bullWorker.close();
+    }
+
+    const recreated = await create({ cron: '0 0 4 * * *' });
+    expect(recreated.items![0]!.status!.code).toBe(200);
+    expect((await schedulerOf('recreated-job-id')).pattern).toBe('0 0 4 * * *');
+  }, 15000);
 
   it('should reject a recurring job with both cron and every', async () => {
     const result = await worker.schedulingService.create(JobList.fromPartial({

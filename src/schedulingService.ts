@@ -430,7 +430,9 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
       return queue.getJob(jobId);
     }
     const next = (await queue.getJobScheduler(repeatId))?.next;
-    return next ? queue.getJob(`repeat:${repeatId}:${next}`) : undefined;
+    const job = next ? await queue.getJob(`repeat:${repeatId}:${next}`) : undefined;
+    // finished: the schedule has ended
+    return job?.finishedOn ? undefined : job;
   }
 
   // TODO: remove with the BullMQ 6 upgrade
