@@ -434,6 +434,8 @@ describe(`testing scheduling-srv ${testSuffix}: Kafka`, async () => {
         }
       };
 
+      await new Promise(resolve => setTimeout(resolve, 2000 - Date.now() % 2000));
+
       const offset = await jobTopic.$offset(BigInt(-1));
       await jobTopic.emit('createJobs', { items: [job], subject });
       await new Promise(resolve => setTimeout(resolve, 200));
