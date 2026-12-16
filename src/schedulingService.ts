@@ -430,7 +430,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
 
   // TODO: remove with the BullMQ 6 upgrade
   private async convertLegacyRepeatables(): Promise<void> {
-    const isLegacy = (entry: JobSchedulerJson) => !entry.template && entry.iterationCount === undefined;
+    const isLegacy = (entry?: JobSchedulerJson) => !!entry && !entry.template && entry.iterationCount === undefined;
     for (const queue of this.queuesList) {
       try {
         const legacyEntries = (await queue.getJobSchedulers()).filter(isLegacy);
@@ -465,7 +465,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
       }
     }
     if (remaining.length > 0) {
-      this.logger?.warn('Legacy repeatable jobs left: BullMQ 6 cannot run them, recreate or delete them before upgrading', { remaining });
+      this.logger?.warn('Legacy repeatable jobs left: remove them by key and create them again before upgrading to BullMQ 6', { remaining });
     } else {
       this.logger?.info('No legacy repeatable jobs left');
     }
@@ -492,6 +492,9 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     const now = Date.now();
 
     if (pendingJob) {
+      if (['completed', 'failed', 'unknown'].includes(await pendingJob.getState())) {
+        throw new Error(`Run ${pendingJob.id} was just finished by a worker`);
+      }
       await queue.upsertJobScheduler(schedulerId, this.toSchedulerRepeatOpts(repeat, scsJobId), {
         name: pendingJob.name,
         data: pendingJob.data,

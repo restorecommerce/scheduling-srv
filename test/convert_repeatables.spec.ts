@@ -233,6 +233,47 @@ describe('converting legacy repeatable jobs to job schedulers', () => {
     expect((await queue.getJobSchedulers()).map(s => s.key).sort()).toEqual(before);
   });
 
+  it('should not convert an old-key job whose run a worker has just finished', async () => {
+    const { connection } = legacyQueue.opts;
+    const raceQueue = new Queue('convert-repeatables-finished', { connection });
+    const oldKeyRaceQueue = new Queue58(raceQueue.name, { connection: connection as any });
+    try {
+      await raceQueue.obliterate({ force: true });
+      const jobId = 'legacy-finished-job-id';
+      const { repeatId } = await seedLegacyRepeatable(oldKeyRaceQueue, jobId, { every: 1000 });
+      const [entry] = await raceQueue.getJobSchedulers();
+      const pendingJobs = await raceQueue.getDelayed();
+      const bullWorker = new BullWorker(raceQueue.name, async (): Promise<void> => undefined, { connection });
+      await new Promise(resolve => bullWorker.once('completed', resolve));
+      await bullWorker.close();
+
+      await expect((worker.schedulingService as any).convertLegacyRepeatable(raceQueue, entry, pendingJobs))
+        .rejects.toThrow('was just finished by a worker');
+      expect((await raceQueue.getJobSchedulers()).map(s => s.key)).toEqual([entry.key]);
+      const open = await raceQueue.getJobs(['delayed', 'prioritized', 'waiting']);
+      expect(open).toHaveLength(1);
+      await repeatIdClient.del([jobId, repeatId]);
+    } finally {
+      await raceQueue.obliterate({ force: true });
+      await raceQueue.close();
+      await oldKeyRaceQueue.close();
+    }
+  });
+
+  it('should convert the other jobs of a queue that has a broken entry', async () => {
+    const client: any = await queue.client;
+    const brokenKey = 'a'.repeat(32);
+    await client.zadd(queue.toKey('repeat'), Date.now(), brokenKey);
+    try {
+      await seedLegacyRepeatable(legacyQueue, CRON_JOB_ID, { cron: CRON });
+      await (worker.schedulingService as any).convertLegacyRepeatables();
+      const entries = (await queue.getJobSchedulers()).filter(Boolean);
+      expect(entries.filter(entry => !entry.template)).toHaveLength(0);
+    } finally {
+      await client.zrem(queue.toKey('repeat'), brokenKey);
+    }
+  });
+
   it('should neither repeat nor continue a hashed-key run that a worker takes during the conversion', async () => {
     const jobId = 'legacy-race-job-id';
     const { connection } = legacyQueue.opts;
