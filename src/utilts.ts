@@ -14,7 +14,7 @@ import {
 } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/access_control.js';
 import { Subject } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/auth.js';
 import { JobsOptions } from 'bullmq';
-import { FilterOpts, KafkaOpts, Priority } from './types.js';
+import { FilterOpts, KafkaOpts, Priority, RepeatInput } from './types.js';
 import { Data } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
 import { Attribute } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/attribute.js';
 
@@ -185,10 +185,16 @@ export function _filterKafkaJob<T extends KafkaOpts>(job: T, logger: Logger): Pi
   return picked as any;
 }
 
-export function _filterJobOptions(data: JobsOptions): Pick<JobsOptions, 'priority' | 'attempts' | 'backoff' | 'repeat' | 'jobId' | 'removeOnComplete'> {
-  const picked = _.pick(data, [
+export type FilteredJobOptions = Pick<JobsOptions, 'priority' | 'attempts' | 'backoff' | 'jobId' | 'removeOnComplete'> & {
+  repeat?: RepeatInput;
+};
+
+const toDateString = (value: unknown) => typeof value === 'number' ? new Date(value).toISOString() : value;
+
+export function _filterJobOptions(data: JobsOptions): FilteredJobOptions {
+  const picked: FilteredJobOptions = _.pick(data, [
     'priority', 'attempts', 'backoff', 'repeat', 'jobId', 'removeOnComplete'
-  ]);
+  ]) as FilteredJobOptions;
 
   if (typeof picked?.priority === 'number') {
     picked.priority = Priority[picked.priority] as any;
@@ -201,9 +207,15 @@ export function _filterJobOptions(data: JobsOptions): Pick<JobsOptions, 'priorit
       picked.backoff.type = picked.backoff.type.toUpperCase();
     }
   }
-  // remove key if it exists in repeat
-  if ((picked?.repeat as any)?.key) {
-    delete (picked.repeat as any).key;
+  if (picked?.repeat) {
+    // drop BullMQ's internal fields
+    const { key, pattern, offset, prevMillis, ...repeat } = picked.repeat as RepeatInput & Record<string, any>;
+    if (pattern && !repeat.cron) {
+      repeat.cron = pattern;
+    }
+    repeat.startDate = repeat.every ? undefined : toDateString(repeat.startDate) as string;
+    repeat.endDate = toDateString(repeat.endDate) as string;
+    picked.repeat = _.omitBy(repeat, _.isUndefined);
   }
 
   return picked;

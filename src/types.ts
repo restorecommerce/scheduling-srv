@@ -36,9 +36,24 @@ export interface JobType {
   opts?: JobsOptions;
 }
 
+export interface RepeatInput {
+  cron?: string;
+  pattern?: string;
+  every?: number;
+  tz?: string;
+  utc?: boolean;
+  startDate?: string | number | Date;
+  endDate?: string | number | Date;
+  limit?: number;
+  count?: number;
+  jobId?: string;
+}
+
+export type NewJobOptions = Omit<JobsOptions, 'repeat'> & { repeat?: RepeatInput };
+
 export interface NewJob {
   type: string;
-  options: JobsOptions;
+  options: NewJobOptions;
   when?: string;
   data: Data;
   id?: string; // mapped to jobId of bull

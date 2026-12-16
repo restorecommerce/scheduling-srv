@@ -465,7 +465,9 @@ describe(`testing scheduling-srv ${testSuffix}: gRPC`, () => {
   describe(`should create a recurring job ${testSuffix}`, { timeout: 8000 }, function (): void {
     it(`should create a recurring job and delete it after some executions ${testSuffix}`, async () => {
       let jobExecs = 0;
+      let firstRunAt!: number;
       const w = await runWorker('test-job', 1, cfg, logger, worker.events, async (job) => {
+        firstRunAt ??= Date.now();
         validateScheduledJob(job, 'RECCUR', logger);
 
         let result = await grpcSchedulingSrv.read(JobReadRequest.fromPartial({ subject }), {});
@@ -508,6 +510,7 @@ describe(`testing scheduling-srv ${testSuffix}: gRPC`, () => {
 
       const offset = await jobEvents.$offset(BigInt(-1));
 
+      const createdAt = Date.now();
       const createdJob = await grpcSchedulingSrv.create({
         items: [job], subject
       }, {});
@@ -527,6 +530,11 @@ describe(`testing scheduling-srv ${testSuffix}: gRPC`, () => {
       await new Promise(resolve => setTimeout(resolve, 100));
 
       await w.pause();
+
+      // first run is at the next interval, not right away
+      should.exist(firstRunAt);
+      firstRunAt.should.be.aboveOrEqual(Math.floor(createdAt / 2000) * 2000 + 2000);
+      (firstRunAt - createdAt).should.be.below(3000);
     });
     it('should create a recurring job based on id and remove on completed', async () => {
       const data = {
@@ -564,6 +572,63 @@ describe(`testing scheduling-srv ${testSuffix}: gRPC`, () => {
       createdJob.items![0]!.status!.message!.should.equal('success');
       createdJob.operation_status!.code!.should.equal(200);
       createdJob.operation_status!.message!.should.equal('success');
+    });
+    it('should read a recurring job by its id and return its cron expression', async () => {
+      const result = await grpcSchedulingSrv.read(JobReadRequest.fromPartial({
+        filter: { job_ids: ['test-job-id'] }, subject
+      }), {});
+      result.items!.should.have.length(1);
+      const readJob = result.items![0]!;
+      readJob.status!.code!.should.equal(200);
+      readJob.payload!.id!.should.equal('test-job-id');
+      readJob.payload!.options!.repeat!.cron!.should.equal('*/2 * * * * *');
+      readJob.payload!.options!.repeat!.jobId!.should.equal('test-job-id');
+      validateJob(readJob.payload, logger);
+      result.operation_status!.code!.should.equal(200);
+    });
+    it('should upsert an existing recurring job', async () => {
+      const id = 'test-upsert-recurring-job-id';
+      const job = {
+        id,
+        type: 'test-job',
+        queue_name: 'test-job',
+        data: {
+          payload: marshallProtobufAny({
+            testValue: 'test-value'
+          })
+        },
+        options: {
+          priority: JobOptions_Priority.HIGH,
+          attempts: 1,
+          backoff: {
+            delay: 1000,
+            type: Backoff_Type.FIXED,
+          },
+          repeat: {
+            cron: '0 0 1 * * *' // daily, does not run during the test
+          }
+        }
+      };
+      const created = await grpcSchedulingSrv.create({ items: [job], subject }, {});
+      created.items![0]!.status!.code!.should.equal(200);
+
+      const upserted = await grpcSchedulingSrv.upsert({
+        items: [{ ...job, options: { ...job.options, repeat: { cron: '0 0 2 * * *' } } }], subject
+      });
+      upserted.items!.should.have.length(1);
+      upserted.items![0]!.status!.code!.should.equal(200);
+      upserted.items![0]!.payload!.id!.should.equal(id);
+      upserted.items![0]!.payload!.options!.repeat!.cron!.should.equal('0 0 2 * * *');
+
+      const result = await grpcSchedulingSrv.read(JobReadRequest.fromPartial({
+        filter: { job_ids: [id] }, subject
+      }), {});
+      result.items!.should.have.length(1);
+      result.items![0]!.status!.code!.should.equal(200);
+      result.items![0]!.payload!.options!.repeat!.cron!.should.equal('0 0 2 * * *');
+
+      const deleted = await grpcSchedulingSrv.delete(DeleteRequest.fromPartial({ ids: [id], subject }), {});
+      deleted.status![0]!.code!.should.equal(200);
     });
     it('should delete a recurring job based on provided id and throw an error on read operation', async () => {
       const deletedJob = await grpcSchedulingSrv.delete(DeleteRequest.fromPartial({

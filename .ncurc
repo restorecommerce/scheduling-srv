@@ -4,3 +4,5 @@ reject:
   - '@bull-board/koa'
   - 'bullmq'
   - redis
+  # keep old, used in test/convert_repeatables.spec.ts
+  - 'bullmq-5.8'
