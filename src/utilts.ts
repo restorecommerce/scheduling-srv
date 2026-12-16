@@ -213,7 +213,7 @@ export function _filterJobOptions(data: JobsOptions): FilteredJobOptions {
     if (pattern && !repeat.cron) {
       repeat.cron = pattern;
     }
-    repeat.startDate = toDateString(repeat.startDate) as string;
+    repeat.startDate = repeat.every ? undefined : toDateString(repeat.startDate) as string;
     repeat.endDate = toDateString(repeat.endDate) as string;
     picked.repeat = _.omitBy(repeat, _.isUndefined);
   }

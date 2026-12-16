@@ -386,7 +386,6 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     if (scsJobId) {
       opts.jobId = scsJobId;
     }
-    // cron
     const pattern = repeat.pattern ?? repeat.cron;
     if (pattern) {
       opts.pattern = pattern;
@@ -405,19 +404,13 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     if (repeat.limit) {
       opts.limit = repeat.limit;
     }
-    const startDate = repeat.startDate ? new Date(repeat.startDate).getTime() : undefined;
     if (opts.every) {
       // without a start date, the first run would be right away
-      const now = Date.now();
-      opts.startDate = startDate !== undefined && startDate > now ? startDate : this.nextEverySlot(opts.every, now);
-    } else if (startDate) {
-      opts.startDate = startDate;
+      opts.startDate = Math.floor(Date.now() / opts.every) * opts.every + opts.every;
+    } else if (repeat.startDate) {
+      opts.startDate = new Date(repeat.startDate).getTime();
     }
     return opts;
-  }
-
-  private nextEverySlot(every: number, after: number): number {
-    return Math.floor(after / every) * every + every;
   }
 
   // same source, same id: avoids duplicate schedulers
@@ -499,12 +492,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     const now = Date.now();
 
     if (pendingJob) {
-      const repeatOpts = this.toSchedulerRepeatOpts(repeat, scsJobId);
-      if (repeatOpts.every) {
-        // keep the old run times
-        repeatOpts.startDate = entry.next > now ? entry.next : this.nextEverySlot(repeatOpts.every, now);
-      }
-      await queue.upsertJobScheduler(schedulerId, repeatOpts, {
+      await queue.upsertJobScheduler(schedulerId, this.toSchedulerRepeatOpts(repeat, scsJobId), {
         name: pendingJob.name,
         data: pendingJob.data,
         opts: templateOpts,

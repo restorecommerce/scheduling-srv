@@ -93,14 +93,15 @@ describe('recurring jobs as job schedulers', () => {
     expect(repeat.endDate).toBe(endDate);
   });
 
-  it('should start an `every` job at a requested future start date', async () => {
+  it('should ignore the start date of an `every` job, as legacy repeatable jobs did', async () => {
     const startDate = new Date(Date.now() + DAY).toISOString();
     const result = await worker.schedulingService.create(JobList.fromPartial({
       items: [recurringJob('start-every-job-id', { every: 60000, startDate })],
       subject: {},
     }));
     expect(result.items![0]!.status!.code).toBe(200);
-    expect((await schedulerOf('start-every-job-id')).next).toBe(Date.parse(startDate));
+    expect((result.items![0]!.payload!.options!.repeat as any).startDate).toBeUndefined();
+    expect((await schedulerOf('start-every-job-id')).next).toBeLessThanOrEqual(Date.now() + 60000);
   });
 
   it('should run an `every` job at multiples of the interval, as legacy repeatable jobs did', async () => {
