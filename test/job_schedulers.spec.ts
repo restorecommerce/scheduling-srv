@@ -1,6 +1,7 @@
 import { it, describe, beforeAll, afterAll, expect, vi } from 'vitest';
 import { Queue, Worker as BullWorker } from 'bullmq';
 import { createClient, RedisClientType } from 'redis';
+import { OffsetStore } from '@restorecommerce/chassis-srv';
 import { JobList, JobReadRequest } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
 import { Worker } from '../src/worker.js';
 import { marshallProtobufAny } from '../src/utilts.js';
@@ -53,6 +54,7 @@ describe('recurring jobs as job schedulers', () => {
     await repeatIdClient.connect();
     await repeatIdClient.del(ids);
 
+    // stop() doesn't cancel this timer, so it would run after Kafka is closed    vi.spyOn(OffsetStore.prototype, 'updateTopicOffsets').mockResolvedValue();
     worker = new Worker();
     cfg.set('events:kafka:groupId', 'job-schedulers');
     await worker.start(cfg);

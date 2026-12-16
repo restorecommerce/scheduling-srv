@@ -3,6 +3,7 @@ import { Job, Queue, Worker as BullWorker } from 'bullmq';
 // creates jobs with the old key format
 import { Queue as Queue58 } from 'bullmq-5.8';
 import { createClient, RedisClientType } from 'redis';
+import { OffsetStore } from '@restorecommerce/chassis-srv';
 import { JobReadRequest } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
 import { DeleteRequest } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/resource_base.js';
 import { Worker } from '../src/worker.js';
@@ -95,6 +96,8 @@ describe('converting legacy repeatable jobs to job schedulers', () => {
     expect((await legacyQueue.getJobSchedulers()).filter(s => !s.template)).toHaveLength(4);
     expect((await legacyQueue.getJobSchedulers()).filter(s => s.key.includes(':'))).toHaveLength(2);
 
+    // stop() doesn't cancel this timer, so it would run after Kafka is closed
+    vi.spyOn(OffsetStore.prototype, 'updateTopicOffsets').mockResolvedValue();
     worker = new Worker();
     cfg.set('events:kafka:groupId', 'convert-repeatables');
     await worker.start(cfg);
