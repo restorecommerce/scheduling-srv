@@ -50,14 +50,14 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
   protected defaultQueueName: string;
   protected resourceEventsEnabled: boolean;
   protected canceledJobs: Set<string>;
-  protected repeatJobIdRedisClient: RedisClientType<any, any>;
+  protected repeatJobIdRedisClient: RedisClientType;
   protected techUser: Subject;
 
   constructor(
     protected readonly jobEvents: kafkaClient.Topic,
     protected readonly redisConfig: any,
     protected readonly logger: Logger,
-    protected readonly redisClient: RedisClientType<any, any>,
+    protected readonly redisClient: RedisClientType,
     protected readonly bullOptions: any,
     protected readonly cfg: any,
   ) {
@@ -257,7 +257,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
       // for recurring jobs
       if (job?.name) {
         try {
-          lastRunTime = await this.redisClient.get(job.name);
+          lastRunTime = await this.redisClient.get(job.name) as string | null;
         } catch (error: any) {
           this.logger?.error(
             'Error reading the last run time for job type:',
@@ -698,7 +698,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     let redisValue;
     try {
       if (key) {
-        redisValue = await this.repeatJobIdRedisClient.get(key);
+        redisValue = await this.repeatJobIdRedisClient.get(key) as string | null;
       }
       if (redisValue) {
         return JSON.parse(redisValue);

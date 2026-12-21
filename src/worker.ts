@@ -52,8 +52,8 @@ registerProtoMeta(
 class JobsCommandInterface extends chassis.CommandInterface {
   schedulingService: SchedulingService;
   constructor(server: chassis.Server, cfg: any, logger: any, events: Events,
-    schedulingService: SchedulingService, redisClient: RedisClientType<any, any>) {
-    super(server, cfg, logger, events, redisClient);
+    schedulingService: SchedulingService, redisClient: RedisClientType) {
+    super(server, cfg, logger, events, redisClient as any);
     this.schedulingService = schedulingService;
   }
 
@@ -222,7 +222,7 @@ export class Worker {
 
     const reccurTimeCfg = cfg.get('redis');
     reccurTimeCfg.database = cfg.get('redis:db-indexes:db-reccurTime');
-    const redisClient: RedisClientType<any, any> = createClient(reccurTimeCfg);
+    const redisClient: RedisClientType = createClient(reccurTimeCfg);
     redisClient.on('error', (error) => {
       logger?.error('Redis client error in recurring time store', decomposeError(error))
     });
@@ -248,7 +248,7 @@ export class Worker {
     // init redis client for subject index
     const redisConfigSubject = cfg.get('redis');
     redisConfigSubject.database = cfg.get('redis:db-indexes:db-subject');
-    const redisSubjectClient: RedisClientType<any, any> = createClient(redisConfigSubject);
+    const redisSubjectClient: RedisClientType = createClient(redisConfigSubject);
     redisSubjectClient.on('error', (error) => {
       logger?.error('Redis client error in subject store', decomposeError(error))
     });
