@@ -1,6 +1,6 @@
 import { JobsOptions } from 'bullmq';
 
-import { Data } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
+import { Data, Repeat } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
 
 export enum Priority {
   NORMAL = 100,
@@ -36,9 +36,11 @@ export interface JobType {
   opts?: JobsOptions;
 }
 
+export type NewJobOptions = JobsOptions & { repeat?: Repeat };
+
 export interface NewJob {
   type: string;
-  options: JobsOptions;
+  options: NewJobOptions;
   when?: string;
   data: Data;
   id?: string; // mapped to jobId of bull

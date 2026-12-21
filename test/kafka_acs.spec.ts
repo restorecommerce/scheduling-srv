@@ -23,7 +23,7 @@ import {
   validateJobDonePayload,
   cfg,
 } from './utils.js';
-import { it, describe, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
+import { it, describe, beforeEach, afterEach, beforeAll, afterAll, expect } from 'vitest';
 
 /**
  * NOTE: Running instances of Redis and Kafka are required to run the tests.
@@ -433,6 +433,9 @@ describe(`testing scheduling-srv ${testSuffix}: Kafka`, async () => {
           }
         }
       };
+
+      // start right after a 2s slot, so no run happens during the checks
+      await new Promise(resolve => setTimeout(resolve, 2000 - Date.now() % 2000));
 
       const offset = await jobTopic.$offset(BigInt(-1));
       await jobTopic.emit('createJobs', { items: [job], subject });

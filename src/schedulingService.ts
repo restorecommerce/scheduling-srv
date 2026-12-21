@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as _ from 'lodash-es';
+import { isTruthy, omit, pickBy } from 'remeda';
 import { errors } from '@restorecommerce/chassis-srv';
 import * as kafkaClient from '@restorecommerce/kafka-client';
 import {
@@ -28,7 +29,7 @@ import {
   DeleteResponse,
   ResourceListResponse
 } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/resource_base.js';
-import { Queue, QueueOptions, Job as BullJob } from 'bullmq';
+import { Queue, QueueOptions, Job as BullJob, JobSchedulerJobOptions } from 'bullmq';
 import { Status } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/status.js';
 import { Subject } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/auth.js';
 import { Meta } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/meta.js';
@@ -195,12 +196,11 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
 
           logger?.info('Received Job event', { event: eventName });
           logger?.info('Job details', job);
-          const jobData: any = await queue.getJob(job.id).catch(error => {
-            logger?.error('Error retrieving job ${job.id} from queue', decomposeError(error));
-          });
 
-          if (job?.delete_scheduled) {
-            await queue.removeRepeatable(jobData.name, jobData.opts.repeat);
+          if (job?.delete_scheduled && job.id?.startsWith('repeat:')) {
+            await queue.removeJobScheduler(job.id.split(':')[1]).catch(error => {
+              logger?.error(`Error removing the scheduler of job ${job.id}`, decomposeError(error));
+            });
           }
         }
       );
@@ -280,14 +280,15 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
           );
         }
 
-        if ((job?.opts?.repeat as any)?.pattern && lastRunTime?.time) {
+        const pattern = (job.opts as JobSchedulerJobOptions).repeat?.pattern;
+        if (pattern && lastRunTime?.time) {
           const options = {
             currentDate: new Date(lastRunTime.time),
             endDate: new Date(),
             iterator: true
           };
           try {
-            const intervalTime = CronExpressionParser.parse((job.opts.repeat as any).pattern, options);
+            const intervalTime = CronExpressionParser.parse(pattern, options);
             while (intervalTime?.hasNext()) {
               const nextInterval = intervalTime.next();
               // schedule it as one time job for now or immediately
@@ -378,51 +379,31 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     return job;
   }
 
-  /**
-   * get next job execution time in mili seconds
-   * @param millis
-   * @param opts
-   */
-  getNextMillis(millis: number, opts: any) {
-    if (opts?.every) {
-      return Math.floor(millis / opts.every) * opts.every + opts.every;
-    }
+  // stable per job, but must differ from the job id (both are keys in the repeat id store)
+  private schedulerId(jobId: string): string {
+    return createHash('md5').update(jobId).digest('hex');
+  }
 
-    const currentDate =
-      opts?.startDate && new Date(opts.startDate) > new Date(millis)
-        ? new Date(opts.startDate)
-        : new Date(millis);
-    const interval = CronExpressionParser.parse(
-      opts.cron,
-      _.defaults(
-        {
-          currentDate
-        },
-        opts
-      )
-    );
-
-    try {
-      return interval.next().getTime();
-    } catch (e) {
-      this.logger?.error('Error getting next job execution time');
+  private async findJob(queue: Queue, jobId: string, repeatId?: string): Promise<BullJob | undefined> {
+    if (!repeatId) {
+      return queue.getJob(jobId);
     }
+    const next = (await queue.getJobScheduler(repeatId))?.next;
+    const job = next ? await queue.getJob(`repeat:${repeatId}:${next}`) : undefined;
+    // schedule has ended
+    return job?.finishedOn ? undefined : job;
   }
 
   /**
    * store the mapping from repeateKey to external interface SCS job Id, and
    * also the mapping other way around i.e. from SCS job Id to repeatKey (needed for read operations)
-   * @param name - job name
-   * @param repeat - job repeate options
-   * @param jobId - job id
    */
-  async storeRepeatKey(repeatId: string, scsJobId: string, options: any) {
+  async storeRepeatKey(repeatId: string, scsJobId: string) {
     try {
       if (repeatId && scsJobId) {
         this.logger?.info('Repeat key mapped to external SCS JobId', { repeatId, scsJobId });
         await this.repeatJobIdRedisClient.set(repeatId, scsJobId);
-        const jobIdData = { repeatId, options };
-        await this.repeatJobIdRedisClient.set(scsJobId, JSON.stringify(jobIdData));
+        await this.repeatJobIdRedisClient.set(scsJobId, JSON.stringify({ repeatId }));
       }
     } catch (error: any) {
       this.logger?.error('Error storing repeatKey to redis', decomposeError(error));
@@ -529,9 +510,6 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
         } else {
           job.options.jobId = job.id;
         }
-        if (job?.options?.repeat) {
-          (job as any).options.repeat.jobId = job.id;
-        }
       }
 
       if (!job.data.meta) {
@@ -563,14 +541,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
         job.options.priority = typeof job.options.priority === 'number' ? job.options.priority : Priority[job.options.priority] as unknown as number;
       }
 
-      // if its a repeat job and tz is empty delete the key (else cron parser throws an error)
-      if (job?.options?.repeat?.tz === '') {
-        delete job.options.repeat.tz;
-      }
-
-      const bullOptions = {
-        ...job.options
-      };
+      const { repeat, ...bullOptions } = job.options;
 
       if ((bullOptions as any).timeout === 1) {
         delete (bullOptions as any).timeout;
@@ -582,13 +553,37 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
       if (_.isEmpty(queue)) {
         queue = _.find(this.queuesList, { name: this.defaultQueueName });
       }
-      const submittedJob = await queue.add(job.type, job.data, bullOptions);
-      if (submittedJob?.id?.startsWith('repeat:')) {
-        const repeatJobId = submittedJob?.id?.split(':')[1];
-        await this.storeRepeatKey(repeatJobId, job.id, job.options);
-      } else if (submittedJob?.id) {
+      let submittedJob: BullJob | undefined;
+      try {
+        if (repeat) {
+          const { cron, every, tz, startDate, endDate } = pickBy(repeat, isTruthy);
+          submittedJob = await queue.upsertJobScheduler(this.schedulerId(job.id), {
+            pattern: cron,
+            every,
+            tz,
+            endDate,
+            startDate: every ? Math.floor(Date.now() / every) * every + every : startDate,
+          }, { name: job.type, data: job.data, opts: omit(bullOptions, ['jobId', 'delay']) });
+        } else {
+          submittedJob = await queue.add(job.type, job.data, bullOptions);
+        }
+      } catch (err: any) {
+        this.logger?.error('Error scheduling job', { id: job.id, type: job.type }, decomposeError(err));
+        jobListResponse.items.push({ status: { id: job.id, code: 400, message: err.message } });
+        continue;
+      }
+      if (!submittedJob) {
+        jobListResponse.items.push({
+          status: { id: job.id, code: 400, message: `Job ${job.id} has no future executions` }
+        });
+        continue;
+      }
+      if (submittedJob.id?.startsWith('repeat:')) {
+        const repeatJobId = submittedJob.id.split(':')[1];
+        await this.storeRepeatKey(repeatJobId, job.id);
+      } else if (submittedJob.id) {
         // future job with when
-        await this.storeRepeatKey(submittedJob.id, job.id, job.options);
+        await this.storeRepeatKey(submittedJob.id, job.id);
       }
       this.logger?.verbose(`job@${job.type} created`, job);
       result.push(submittedJob);
@@ -761,49 +756,23 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
         // jobIDsCopy should contain the jobIDs duplicate values
         // after the for loop ends
         const jobIDsCopy: string[] = [];
-        for (let jobID of jobIDs ?? []) {
-          const jobIdData = await this.getRedisValue(jobID as string);
+        for (const requestedId of jobIDs ?? []) {
+          const jobID = requestedId as string;
+          const jobIdData = await this.getRedisValue(jobID);
           // future jobs scheduled with `when` will have same repeatId as external SCS jobID
-          if (jobIdData?.repeatId && (jobIdData.repeatId != jobID)) {
-            const repeatId = jobIdData.repeatId;
-            if (jobIdData?.options?.repeat?.cron && jobIdData?.options?.repeat?.every) {
-              jobListResponse.items.push({
-                status: {
-                  id: jobID.toString(),
-                  code: 400,
-                  message: 'Both .cron and .every options are defined for this repeatable job'
-                }
-              });
-              continue;
-            }
-            const nextMillis = this.getNextMillis(Date.now(), jobIdData.options.repeat);
-            this.logger?.debug('Repeatable job identifier', { id: jobID, repeatId: `repeat:${repeatId}:${nextMillis}` });
-            // map the repeatKey with nextmilis for bull repeatable jobID
-            jobID = `repeat:${repeatId}:${nextMillis}`;
-          }
+          const repeatId = jobIdData?.repeatId !== jobID ? jobIdData?.repeatId : undefined;
           for (const queue of this.queuesList) {
-            await new Promise((resolve, reject) => {
-              // getJob returns job or null
-              queue.getJob(jobID).then(job => {
-                if (job?.opts?.repeat?.pattern) {
-                  (job.opts.repeat as any).cron = job.opts.repeat.pattern;
-                  delete job.opts.repeat.pattern;
-                }
-                resolve(job);
-                if (!_.isEmpty(job)) {
-                  result.push(job);
-                  if ((job as any)?.opts?.repeat?.jobId) {
-                    jobIDsCopy.push((job as any).opts.repeat.jobId);
-                  } else {
-                    jobIDsCopy.push(jobID);
-                  }
-                }
-              }).catch(err => {
-                jobListResponse.items.push({
-                  status: this.catchStatus(jobID.toString(), err, `Error reading job ${jobID}`)
-                });
+            try {
+              const job = await this.findJob(queue, jobID, repeatId);
+              if (job) {
+                result.push(job);
+                jobIDsCopy.push(jobID);
+              }
+            } catch (err: any) {
+              jobListResponse.items.push({
+                status: this.catchStatus(jobID, err, `Error reading job ${jobID}`)
               });
-            });
+            }
           }
         }
         if (!_.isEqual(jobIDs.sort(), jobIDsCopy.sort())) {
@@ -822,14 +791,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
         try {
           let jobsList: any[] = [];
           for (const queue of this.queuesList) {
-            const getJobsResult = await queue.getJobs(['active', 'delayed', 'repeat']);
-            getJobsResult.forEach((job) => {
-              if (job?.opts?.repeat?.pattern) {
-                (job.opts.repeat as any).cron = job.opts.repeat.pattern;
-                delete job.opts.repeat.pattern;
-              }
-            });
-            jobsList = jobsList.concat(getJobsResult);
+            jobsList = jobsList.concat(await queue.getJobs(['active', 'delayed', 'repeat']));
           }
           result = jobsList;
         } catch (err: any) {
@@ -904,14 +866,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
   async _getJobList(): Promise<BullJob[]> {
     let jobsList: any[] = [];
     for (const queue of this.queuesList) {
-      const getJobsResult = await queue.getJobs(['active', 'delayed', 'repeat']);
-      getJobsResult.forEach((job) => {
-        if (job?.opts?.repeat?.pattern) {
-          (job.opts.repeat as any).cron = job.opts.repeat.pattern;
-          delete job.opts.repeat.pattern;
-        }
-      });
-      jobsList = jobsList.concat(getJobsResult);
+      jobsList = jobsList.concat(await queue.getJobs(['active', 'delayed', 'repeat']));
     }
     return jobsList;
   }
@@ -979,7 +934,7 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
       if ('collection' in request && request.collection) {
         this.logger?.info('Deleting all jobs');
         for (const queue of this.queuesList || []) {
-          const jobs = await queue.getJobs(['paused', 'repeat', 'wait', 'active', 'delayed',
+          const jobs = await queue.getJobs(['repeat', 'wait', 'active', 'delayed',
             'prioritized', 'waiting', 'waiting-children', 'completed', 'failed']);
           for (const job of jobs ?? []) {
             if (!job) {
@@ -1059,7 +1014,6 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
               });
             }
 
-            // since no CB is returned for removeRepeatableByKey by bull
             if (!callback) {
               if (this.resourceEventsEnabled) {
                 dispatch.push(this.jobEvents.emit(
@@ -1249,33 +1203,13 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
     const result = new Array<JobResponse>;
     for (const eachJob of request.items) {
       let jobExists = false;
-      const origJobId = _.cloneDeep(eachJob.id);
+      const jobIdData = await this.getRedisValue(eachJob.id as string);
+      // future jobs scheduled with `when` will have same repeatId as external SCS jobID
+      const repeatId = jobIdData?.repeatId !== eachJob.id ? jobIdData?.repeatId : undefined;
       for (const queue of this.queuesList) {
-        const jobIdData = await this.getRedisValue(eachJob.id as string);
-        // future jobs scheduled with `when` will have same repeatId as external SCS jobID
-        if (jobIdData?.repeatId && (jobIdData.repeatId != origJobId)) {
-          const repeatId = jobIdData.repeatId;
-          if (jobIdData?.options?.repeat?.cron && jobIdData?.options?.repeat?.every) {
-            result.push({
-              status: {
-                id: origJobId,
-                code: 400,
-                message: 'Both .cron and .every options are defined for this repeatable job'
-              }
-            });
-            continue;
-          }
-          const nextMillis = this.getNextMillis(Date.now(), jobIdData.options.repeat);
-          this.logger?.debug('Repeatable job identifier', { id: eachJob.id, repeatId: `repeat:${repeatId}:${nextMillis}` });
-          // map the repeatKey with nextmilis for bull repeatable jobID
-          eachJob.id = `repeat:${repeatId}:${nextMillis}`;
-        }
-        const jobInst = await queue.getJob(eachJob.id);
+        const jobInst = await this.findJob(queue, eachJob.id, repeatId);
         if (jobInst) {
           // existing job update it with the given job identifier
-          if (eachJob.id.startsWith('repeat:')) {
-            eachJob.id = origJobId;
-          }
           result.push(
             ...((await this.update(JobList.fromPartial({ items: [eachJob], subject }), ctx))?.items ?? [])
           );
@@ -1307,7 +1241,10 @@ export class SchedulingService implements SchedulingServiceServiceImplementation
   async clear(): Promise<any> {
     let allJobs: any[] = [];
     for (const queue of this.queuesList) {
-      allJobs = allJobs.concat(await queue.getJobs(['paused', 'repeat', 'wait', 'active', 'delayed',
+      for (const scheduler of await queue.getJobSchedulers()) {
+        await queue.removeJobScheduler(scheduler.key);
+      }
+      allJobs = allJobs.concat(await queue.getJobs(['repeat', 'wait', 'active', 'delayed',
         'prioritized', 'waiting', 'waiting-children', 'completed', 'failed']));
     }
     return Promise.all(allJobs.map(async (job) => job?.remove())).catch(err => {

@@ -13,9 +13,9 @@ import {
   Response_Decision
 } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/access_control.js';
 import { Subject } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/auth.js';
-import { JobsOptions } from 'bullmq';
+import { JobSchedulerRepeatOptions, JobsOptions } from 'bullmq';
 import { FilterOpts, KafkaOpts, Priority } from './types.js';
-import { Data } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
+import { Data, Repeat } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/job.js';
 import { Attribute } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/attribute.js';
 
 // Create a ids client instance
@@ -185,10 +185,16 @@ export function _filterKafkaJob<T extends KafkaOpts>(job: T, logger: Logger): Pi
   return picked as any;
 }
 
-export function _filterJobOptions(data: JobsOptions): Pick<JobsOptions, 'priority' | 'attempts' | 'backoff' | 'repeat' | 'jobId' | 'removeOnComplete'> {
+export type FilteredJobOptions = Pick<JobsOptions, 'priority' | 'attempts' | 'backoff' | 'jobId' | 'removeOnComplete'> & {
+  repeat?: Repeat;
+};
+
+const toDateString = (value?: Date | string | number) => value ? new Date(value).toISOString() : undefined;
+
+export function _filterJobOptions(data: JobsOptions): FilteredJobOptions {
   const picked = _.pick(data, [
     'priority', 'attempts', 'backoff', 'repeat', 'jobId', 'removeOnComplete'
-  ]);
+  ]) as FilteredJobOptions;
 
   if (typeof picked?.priority === 'number') {
     picked.priority = Priority[picked.priority] as any;
@@ -201,9 +207,16 @@ export function _filterJobOptions(data: JobsOptions): Pick<JobsOptions, 'priorit
       picked.backoff.type = picked.backoff.type.toUpperCase();
     }
   }
-  // remove key if it exists in repeat
-  if ((picked?.repeat as any)?.key) {
-    delete (picked.repeat as any).key;
+  if (picked?.repeat) {
+    // map BullMQ repeat options back to the proto Repeat
+    const { pattern, offset, startDate, endDate, ...repeat } = picked.repeat as JobSchedulerRepeatOptions;
+    picked.repeat = {
+      ...repeat,
+      cron: pattern,
+      // internal for `every` jobs
+      startDate: repeat.every ? undefined : toDateString(startDate),
+      endDate: toDateString(endDate),
+    };
   }
 
   return picked;
